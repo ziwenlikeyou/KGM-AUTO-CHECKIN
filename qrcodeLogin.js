@@ -18,6 +18,7 @@ try {
 const SUMMARY_FILE = process.env.GITHUB_STEP_SUMMARY || ''
 const QR_DIR = './qr'
 const KEYS_FILE = './qrkeys.json'
+const MAX_POLL_ATTEMPTS = 30
 
 /**
  * 向 GitHub Step Summary 追加 Markdown 内容。
@@ -221,31 +222,46 @@ async function waitMode() {
     close_api(api)
     throw e
   }
-  let parsed
   try {
-    parsed = JSON.parse(fs.readFileSync(KEYS_FILE, 'utf8'))
-  } catch {
-    throw new Error('未找到二维码密钥文件，请确认已先运行「生成登录二维码图片」步骤')
-  }
-  const { number, keys } = parsed
-  const USERINFO = process.env.USERINFO
-  const APPEND_USER = process.env.APPEND_USER
-  const userinfo = (USERINFO && APPEND_USER == "是") ? JSON.parse(USERINFO) : []
+    let parsed
+    try {
+      parsed = JSON.parse(fs.readFileSync(KEYS_FILE, 'utf8'))
+    } catch {
+      throw new Error('未找到有效的二维码密钥文件，请确认二维码发布任务已成功完成')
+    }
 
-  const results = []
+    const { number, keys } = parsed
+    if (!Number.isInteger(number) || number < 1 || !Array.isArray(keys)) {
+      throw new Error('二维码密钥文件格式无效')
+    }
 
-  try {
+    const USERINFO = process.env.USERINFO
+    const APPEND_USER = process.env.APPEND_USER
+    let userinfo = []
+    if (USERINFO && APPEND_USER == "是") {
+      try {
+        userinfo = JSON.parse(USERINFO)
+      } catch {
+        throw new Error('追加账号模式下 USERINFO 格式无效，请检查该 Secret 是否为 JSON 数组')
+      }
+      if (!Array.isArray(userinfo)) {
+        throw new Error('追加账号模式下 USERINFO 格式无效，请检查该 Secret 是否为 JSON 数组')
+      }
+    }
+
+    const results = []
+
     for (let n = 0; n < number; n++) {
       const qrcode = keys[n]
       if (!qrcode) {
         printRed(`第 ${n + 1}/${number} 个账号的二维码密钥缺失，跳过`)
-        results.push({ index: n + 1, status: '密钥缺失' })
+        results.push({ index: n + 1, loggedIn: false, status: '❌ 密钥缺失' })
         continue
       }
       printMagenta(`\n正在等待第 ${n + 1}/${number} 个账号扫码登录...`)
       let loggedIn = false
       let expireFlag = false
-      for (let i = 0; i < 30; i++) {
+      for (let i = 0; i < MAX_POLL_ATTEMPTS; i++) {
         const timestrap = Date.now();
         const res = await send(`/login/qr/check?key=${qrcode}&timestrap=${timestrap}`, "GET", {})
         const status = res?.data?.status
@@ -272,21 +288,35 @@ async function waitMode() {
         if (loggedIn || expireFlag) {
           break
         }
-        if (i === 29) {
+        if (i === MAX_POLL_ATTEMPTS - 1) {
           printRed("等待超时\n")
+          break
         }
         // 前 10 次用 3 秒间隔（快速响应），之后用 5 秒间隔
         await delay(i < 10 ? 3000 : 5000)
       }
       results.push({
         index: n + 1,
+        loggedIn,
         status: loggedIn ? '✅ 登录成功' : (expireFlag ? '❌ 二维码过期' : '❌ 等待超时')
       })
     }
-    saveUserinfo(userinfo)
 
     const resultLines = results.map(r => `- 账号 ${r.index}/${number}：${r.status}`).join('\n')
     appendSummary(`### 扫码结果\n\n${resultLines}`)
+
+    const successCount = results.filter(result => result.loggedIn).length
+    if (successCount === 0) {
+      throw new Error('没有账号完成扫码登录，USERINFO 未更新')
+    }
+
+    if (!saveUserinfo(userinfo)) {
+      throw new Error('扫码登录成功，但 USERINFO 未能自动保存；请检查 PAT 及仓库 Secrets 写权限')
+    }
+
+    if (successCount !== number) {
+      throw new Error(`仅 ${successCount}/${number} 个账号登录成功；成功账号已保存，请重新处理失败账号`)
+    }
   } finally {
     close_api(api)
   }
@@ -298,3 +328,4 @@ if (mode === 'wait') {
 } else {
   genMode().then(() => process.exit(0)).catch(e => { console.error(e); process.exit(1) })
 }
+

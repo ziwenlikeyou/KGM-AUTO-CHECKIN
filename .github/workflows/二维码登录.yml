@@ -22,10 +22,120 @@ on:
         options:
           - 否
           - 是
+
 permissions:
-  contents: write
+  contents: read
+  actions: read
+
 jobs:
-  run:
+  publish:
+    name: 生成并发布二维码
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: write
+    outputs:
+      artifact_id: ${{ steps.session_artifact.outputs.artifact-id }}
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v6
+
+      - name: 创建 Node 环境
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: 'npm'
+          cache-dependency-path: ./api/package-lock.json
+
+      - name: 安装依赖
+        run: npm run install
+
+      - name: 生成二维码图片与 HTML 登录页
+        id: gen
+        run: node qrcodeLogin.js gen
+        env:
+          NUMBER: ${{ github.event.inputs.number }}
+
+      - name: 发布二维码图片直链
+        id: publish
+        if: ${{ always() && steps.gen.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="qr-${{ github.run_id }}"
+          gh release create "$TAG" qr/*.png qr/login.html \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "酷狗扫码登录二维码" \
+            --notes "用「酷狗音乐 APP」扫描下方二维码完成登录（约 2 分钟内有效）"
+
+          # 发布成功不代表资产一定齐全；打印链接前逐一确认 Release 中已有全部文件。
+          ASSETS="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          for f in qr/*.png qr/login.html; do
+            NAME="$(basename "$f")"
+            echo "$ASSETS" | grep -Fxq "$NAME" || {
+              echo "::error::Release 缺少二维码资产: $NAME"
+              exit 1
+            }
+          done
+
+          echo ""
+          echo "═══════════════════════════════════════════════════════"
+          echo "  📱 点击下方链接，浏览器直接显示二维码图片："
+          echo "═══════════════════════════════════════════════════════"
+          for f in qr/*.png; do
+            echo "  🔗 https://github.com/${{ github.repository }}/releases/download/$TAG/$(basename "$f")"
+          done
+          echo "═══════════════════════════════════════════════════════"
+
+          {
+            echo "## 🎵 酷狗音乐扫码登录"
+            echo ""
+            echo "发布步骤已经完成，扫码等待任务正在运行。请立即打开二维码："
+            echo ""
+            for f in qr/*.png; do
+              echo "- 🔗 [账号 $(basename "$f" .png | sed 's/qr-//')] https://github.com/${{ github.repository }}/releases/download/$TAG/$(basename "$f")"
+            done
+            echo ""
+            echo "🌐 [HTML 登录页（含所有二维码）](https://github.com/${{ github.repository }}/releases/download/$TAG/login.html)"
+            echo ""
+            echo "⏳ 二维码仅在扫码等待期间保留；等待结束后链接会按 temporary 策略失效。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 保存扫码会话供等待任务使用
+        id: session_artifact
+        if: ${{ always() && steps.publish.outcome == 'success' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: qr-session-${{ github.run_id }}
+          path: qrkeys.json
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: 上传二维码 HTML 页面（发布失败时兜底）
+        if: ${{ always() && steps.gen.outcome == 'success' && steps.publish.outcome != 'success' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: 二维码HTML
+          path: |
+            qr/login.html
+            qr/qr-*.html
+          retention-days: 1
+          if-no-files-found: warn
+
+      - name: 二维码生成或发布失败提示
+        if: ${{ failure() }}
+        run: |
+          echo "::error::❌ 二维码生成或发布失败"
+          echo "排查方向："
+          echo "  1️⃣ 运行器网络是否能访问酷狗接口"
+          echo "  2️⃣ npm 依赖安装是否成功"
+          echo "  3️⃣ Release 是否包含 qr-*.png 与 login.html"
+
+  wait:
+    name: 等待扫码登录
+    needs: publish
+    if: ${{ needs.publish.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -39,84 +149,16 @@ jobs:
           cache: 'npm'
           cache-dependency-path: ./api/package-lock.json
 
-      - name: 检查 GitHub CLI
-        run: |
-          if ! command -v gh >/dev/null 2>&1; then
-            curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg
-            sudo chmod go+r /usr/share/keyrings/githubcli-archive-keyring.gpg
-            echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
-            sudo apt update
-            sudo apt install gh -y
-          fi
-          gh --version
-
       - name: 安装依赖
         run: npm run install
 
-      - name: 生成二维码图片与HTML登录页
-        id: gen
-        run: node qrcodeLogin.js gen
-        env:
-          NUMBER: ${{ github.event.inputs.number }}
-
-      - name: 发布二维码图片直链（👈 点击即可查看，无需下载解压）
-        id: publish
-        if: ${{ always() && steps.gen.outcome == 'success' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          TAG="qr-${{ github.run_id }}"
-          gh release create "$TAG" qr/*.png qr/login.html \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "酷狗扫码登录二维码" \
-            --notes "用「酷狗音乐 APP」扫描下方二维码完成登录（约 2 分钟内有效）"
-
-          echo ""
-          echo "═══════════════════════════════════════════════════════"
-          echo "  📱 点击下方链接，浏览器直接显示二维码图片（无需解压）："
-          echo "═══════════════════════════════════════════════════════"
-          for f in qr/*.png; do
-            echo "  🔗 https://github.com/${{ github.repository }}/releases/download/$TAG/$(basename "$f")"
-          done
-          echo "═══════════════════════════════════════════════════════"
-
-          # 写入 Summary 页面，用户直接在 Summary 即可看到扫码链接
-          {
-            echo "## 🎵 酷狗音乐扫码登录"
-            echo ""
-            echo "请点击下方链接，浏览器打开即可扫码（约 2 分钟内有效）："
-            echo ""
-            for f in qr/*.png; do
-              echo "- 🔗 [账号 $(basename "$f" .png | sed 's/qr-//')] https://github.com/${{ github.repository }}/releases/download/$TAG/$(basename "$f")"
-            done
-            echo ""
-            echo "🌐 [HTML 登录页（含所有二维码）](https://github.com/${{ github.repository }}/releases/download/$TAG/login.html)"
-            echo ""
-            echo "⏳ 二维码有效期约 2 分钟，请尽快扫描"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: 上传二维码 HTML 页面（兜底备份）
-        if: ${{ always() && steps.gen.outcome == 'success' && steps.publish.outcome != 'success' }}
-        uses: actions/upload-artifact@v6
+      - name: 下载扫码会话
+        uses: actions/download-artifact@v7
         with:
-          name: 二维码HTML
-          path: |
-            qr/login.html
-            qr/qr-*.html
-          retention-days: 1
-          if-no-files-found: warn
+          name: qr-session-${{ github.run_id }}
+          path: .
 
-      - name: 二维码生成失败提示
-        if: ${{ failure() }}
-        run: |
-          echo "::error::❌ 二维码生成失败"
-          echo ""
-          echo "排查方向："
-          echo "  1️⃣ 运行器网络是否能访问酷狗接口（查看上方步骤日志）"
-          echo "  2️⃣ npm 依赖安装是否成功"
-
-      - name: 等待扫码登录
-        if: ${{ always() && steps.gen.outcome == 'success' }}
+      - name: 等待扫码并保存 USERINFO
         run: node qrcodeLogin.js wait
         env:
           USERINFO: ${{ secrets.USERINFO }}
@@ -125,32 +167,56 @@ jobs:
           PAT: ${{ secrets.PAT }}
           GITHUB_REPOSITORY: ${{ github.repository }}
 
-      - name: 清理本次二维码 Release 与 Tag
-        if: ${{ always() && steps.publish.outcome == 'success' }}
+  cleanup:
+    name: 清理临时二维码
+    needs:
+      - publish
+      - wait
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v6
+
+      - name: 清理本次二维码 Release、Tag 与会话文件
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.publish.outputs.artifact_id }}
         run: |
           TAG="qr-${{ github.run_id }}"
-          # 删除 Release（--cleanup-tag 同时删除关联的 Git Tag）
           gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" -y --cleanup-tag 2>/dev/null \
-            && echo "✅ 已删除本次 Release 与 Tag: $TAG" || echo "⚠️ Release $TAG 不存在或已删除"
-          # 兜底：确保 Git Tag 也被删除（防止旧版本 gh 不支持 --cleanup-tag）
+            && echo "✅ 已删除本次 Release 与 Tag: $TAG" || echo "ℹ️ Release $TAG 不存在或已删除"
+
+          # 兜底：确保旧版 GitHub CLI 未清掉的远程 Tag 也被删除。
           git tag -d "$TAG" 2>/dev/null || true
           git push --delete origin "$TAG" 2>/dev/null \
             && echo "✅ 已删除远程 Tag: $TAG" || echo "ℹ️ 远程 Tag $TAG 不存在或已清理"
 
+          # 二维码密钥只用于跨 Job 交接，等待结束后立即删除。
+          if [ -n "$ARTIFACT_ID" ]; then
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" \
+              && echo "✅ 已删除扫码会话文件" || echo "⚠️ 扫码会话文件清理失败"
+          fi
+
       - name: 清理旧的二维码 Release 与 Tag
-        if: ${{ always() }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # 保留最新 3 个 qr-* Release，清理更早的残留项。
           gh release list --repo "$GITHUB_REPOSITORY" --limit 100 \
-            | awk '$1 ~ /^qr-/ {print $1}' | head -n -3 \
-            | while read t; do
+            --json tagName,publishedAt \
+            --jq '[.[] | select(.tagName | startswith("qr-"))] | sort_by(.publishedAt) | reverse | .[3:][]? | .tagName' \
+            | while read -r t; do
+                [ -z "$t" ] && continue
                 gh release delete "$t" --repo "$GITHUB_REPOSITORY" -y --cleanup-tag 2>/dev/null
                 git tag -d "$t" 2>/dev/null || true
                 git push --delete origin "$t" 2>/dev/null || true
                 echo "已删除旧 Release 与 Tag: $t"
               done || true
+

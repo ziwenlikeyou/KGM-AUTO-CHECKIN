@@ -29,9 +29,10 @@ function upsertUser(userinfo, loginUser, append) {
 /**
  * 保存 userinfo 到 GitHub Secret，失败时降级为日志输出
  * @param {Array} userinfo - 用户信息数组
+ * @returns {boolean} 是否已成功写入 GitHub Secret
  */
 function saveUserinfo(userinfo) {
-  if (!userinfo.length) return
+  if (!userinfo.length) return false
 
   const userinfoJSON = JSON.stringify(userinfo)
 
@@ -39,14 +40,17 @@ function saveUserinfo(userinfo) {
     try {
       setRepoSecret('USERINFO', userinfoJSON)
       printGreen('secret <USERINFO> 更改成功')
+      return true
     } catch (error) {
       printRed('自动写入 secret <USERINFO> 出错')
       console.dir(sanitizeForLog({ message: error.message }), { depth: null })
       printUserinfoFallback(userinfoJSON)
+      return false
     }
   } else {
     printYellow('PAT/GH_TOKEN 未配置，无法自动写入 secret <USERINFO>')
     printUserinfoFallback(userinfoJSON)
+    return false
   }
 }
 
@@ -65,3 +69,4 @@ function printUserinfoFallback(userinfoJSON) {
 }
 
 export { upsertUser, saveUserinfo }
+
